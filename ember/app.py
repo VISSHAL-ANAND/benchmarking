@@ -5,9 +5,20 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from . import core
+from . import core, runner
+from contextlib import asynccontextmanager
+import fcntl
 
-app=FastAPI(title='ASH // EMBER',version='0.2.0',docs_url=None,redoc_url=None,openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    core.ROOT.mkdir(parents=True,exist_ok=True)
+    with (core.ROOT/'service.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        runner.interrupt_old()
+        yield
+
+
+app=FastAPI(title='ASH // EMBER',version='0.3.0',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=['localhost','127.0.0.1','[::1]','testserver'])
 @app.middleware('http')
 async def security(request:Request, call_next):
@@ -36,7 +47,7 @@ class Plan(BaseModel):
 @app.get('/api/hardware')
 def hw(): return core.hardware()
 @app.get('/api/catalog')
-def catalog(): return {'benchmarks':core.BENCHMARKS,'harnesses':core.HARNESSES,'execution_enabled':False}
+def catalog(): return {'benchmarks':core.BENCHMARKS,'harnesses':core.HARNESSES,'execution_enabled':True,'runnable_benchmarks':list(runner.DATASETS)}
 @app.get('/api/models/search')
 def search(q:str=Query(min_length=2,max_length=100)):
     try: return core.search_models(q)
@@ -75,6 +86,39 @@ def create_plan(p:Plan):
     h=core.hardware(); screen=core.resource_screen(f['size'],h,p.gpu)
     if screen['state']!='candidate': raise HTTPException(409,screen['reasons'])
     return core.save_plan({**p.model_dump(), 'state':'planned','runnable':False,'weight_bytes':f['size'],'weight_sha256':f['sha256'],'license':model['license'],'screen':screen,'hardware':h})
+
+class RunRequest(BaseModel):
+    model: str = Field(min_length=1,max_length=300)
+    benchmark: str = Field(max_length=30)
+    limit: int | None = Field(default=None,ge=1,le=500)
+
+@app.get('/api/evaluation/models')
+def evaluation_models():
+    try:
+        return {'models':runner.models(),'endpoint':runner.endpoint(),'docker':core.hardware()['docker']}
+    except Exception:
+        raise HTTPException(503,'Configured model endpoint unavailable. Start a model server and check EMBER_MODEL_API.')
+
+@app.get('/api/evaluation/jobs')
+def evaluation_jobs():
+    return [{k:v for k,v in j.items() if k!='tasks'} for j in runner.read_jobs()]
+
+@app.post('/api/evaluation/jobs',status_code=202)
+def evaluation_start(p: RunRequest):
+    try: return runner.start_job(p.model,p.benchmark,p.limit)
+    except ValueError as exc: raise HTTPException(409,str(exc))
+    except Exception: raise HTTPException(503,'Model endpoint or local evaluation service unavailable')
+
+@app.post('/api/evaluation/jobs/{job_id}/cancel')
+def evaluation_cancel(job_id: UUID):
+    try: return runner.cancel(str(job_id))
+    except KeyError: raise HTTPException(404,'Run not found')
+
+@app.get('/api/evaluation/jobs/{job_id}/export')
+def evaluation_export(job_id: UUID):
+    j=runner.get_job(str(job_id))
+    if j is None: raise HTTPException(404,'Run not found')
+    return JSONResponse(j,headers={'Content-Disposition':f'attachment; filename="ember-result-{job_id}.json"'})
 
 static=Path(__file__).parent/'static'
 app.mount('/assets',StaticFiles(directory=static),name='assets')
